@@ -1166,16 +1166,17 @@ input:focus { border-color: var(--line-strong); }
   function loadStore() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return { presets: seedPresets(), seeded: true, haptics: true };
+      if (!raw) return { presets: seedPresets(), seeded: true, haptics: true, mixWithMusic: true };
       const data = JSON.parse(raw);
-      if (!Array.isArray(data.presets)) return { presets: seedPresets(), seeded: true, haptics: data.haptics !== false };
+      if (!Array.isArray(data.presets)) return { presets: seedPresets(), seeded: true, haptics: data.haptics !== false, mixWithMusic: data.mixWithMusic !== false };
       return {
         presets: data.presets.map(function (p) { return makePreset(p); }),
         seeded: true,
-        haptics: data.haptics !== false
+        haptics: data.haptics !== false,
+        mixWithMusic: data.mixWithMusic !== false
       };
     } catch (e) {
-      return { presets: seedPresets(), seeded: true, haptics: true };
+      return { presets: seedPresets(), seeded: true, haptics: true, mixWithMusic: true };
     }
   }
 
@@ -1185,7 +1186,8 @@ input:focus { border-color: var(--line-strong); }
         version: 1,
         seeded: true,
         presets: state.presets,
-        haptics: state.haptics !== false
+        haptics: state.haptics !== false,
+        mixWithMusic: state.mixWithMusic !== false
       }));
     } catch (e) {}
   }
@@ -1285,13 +1287,29 @@ input:focus { border-color: var(--line-strong); }
   }
 
   // ---------- audio (synthesized; upload hook reserved) ----------
-  const audio = { ctx: null, silentEl: null, urls: {}, rendering: false, htmlEl: null };
+  const audio = { ctx: null, silentEl: null, urls: {}, blobs: {}, buffers: {}, decoding: {}, rendering: false, htmlEl: null, unlocked: false };
 
-  function setPlaybackSession() {
+  function mixWithMusic() {
+    return state.mixWithMusic !== false;
+  }
+
+  // iOS picks the page's audio category from navigator.audioSession.type (Safari 16.4+):
+  //   "playback" -> AVAudioSession Playback: ignores the Ring/Silent switch, but interrupts other apps' music.
+  //   "ambient"  -> AVAudioSession Ambient: mixes with other apps' music, but is muted by the Ring/Silent switch.
+  // "Play alongside music" (default) uses "ambient" and plays every sound through Web Audio, because
+  // an <audio> element makes iOS use Playback on its own and makes Android Chrome take audio focus,
+  // which stops music in other apps. Turning it off restores the old silent-switch behaviour.
+  function applyAudioSession() {
     try {
-      if (navigator.audioSession && navigator.audioSession.type !== "playback") {
-        navigator.audioSession.type = "playback";
-      }
+      if (!navigator.audioSession) return;
+      const want = mixWithMusic() ? "ambient" : "playback";
+      if (navigator.audioSession.type !== want) navigator.audioSession.type = want;
+    } catch (e) {}
+  }
+
+  function stopSilentLoop() {
+    try {
+      if (audio.silentEl && !audio.silentEl.paused) audio.silentEl.pause();
     } catch (e) {}
   }
 
@@ -1374,16 +1392,79 @@ input:focus { border-color: var(--line-strong); }
   }
 
   function unlockAudio() {
-    setPlaybackSession();
-    startSilentLoop();
+    applyAudioSession();
+    if (mixWithMusic()) stopSilentLoop();
+    else startSilentLoop();
+    audio.unlocked = true;
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (AC) {
         if (!audio.ctx) audio.ctx = new AC();
-        if (audio.ctx.state === "suspended") audio.ctx.resume();
+        if (audio.ctx.state !== "running" && audio.ctx.state !== "closed") audio.ctx.resume();
       }
     } catch (e) {}
-    prerenderSounds();
+    if (mixWithMusic()) {
+      primeWebAudio();
+      decodeAllCustomSounds();
+    } else {
+      prerenderSounds();
+    }
+  }
+
+  // iOS starts an AudioContext "suspended" (or "interrupted"); sounds scheduled then are silent.
+  // Playing a silent buffer inside a user gesture unlocks it, the same way a tap unlocks <audio>.
+  function primeWebAudio() {
+    try {
+      const ctx = audio.ctx;
+      if (!ctx || audio.primed) return;
+      const b = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = b;
+      src.connect(ctx.destination);
+      src.start(0);
+      audio.primed = true;
+    } catch (e) {}
+  }
+
+  function decodeCustomSound(id) {
+    if (audio.buffers[id]) return Promise.resolve(audio.buffers[id]);
+    if (audio.decoding[id]) return audio.decoding[id];
+    const blob = audio.blobs[id];
+    if (!blob || !audio.ctx || !audio.ctx.decodeAudioData) return Promise.resolve(null);
+    const p = blob.arrayBuffer().then(function (ab) {
+      return new Promise(function (resolve) {
+        let settled = false;
+        const ok = function (buf) { if (!settled) { settled = true; audio.buffers[id] = buf; resolve(buf); } };
+        const bad = function () { if (!settled) { settled = true; resolve(null); } };
+        try {
+          const r = audio.ctx.decodeAudioData(ab, ok, bad);
+          if (r && r.then) r.then(ok, bad);
+        } catch (e) { bad(); }
+      });
+    }).catch(function () { return null; }).then(function (buf) {
+      delete audio.decoding[id];
+      return buf;
+    });
+    audio.decoding[id] = p;
+    return p;
+  }
+
+  function decodeAllCustomSounds() {
+    Object.keys(audio.blobs).forEach(function (id) { decodeCustomSound(id); });
+  }
+
+  function playBuffer(buf) {
+    try {
+      const ctx = audio.ctx;
+      if (!ctx || !buf) return false;
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(0);
+      return true;
+    } catch (e) {
+      return false;
+    }
   }
 
   function prerenderSounds() {
@@ -1594,11 +1675,46 @@ input:focus { border-color: var(--line-strong); }
     }
   }
 
+  function playSoundMixed(id, fire) {
+    const isCustom = id.indexOf("custom:") === 0;
+    const run = function () {
+      if (!isCustom) {
+        if (playSynth(id)) fire("webaudio");
+        return;
+      }
+      const buf = audio.buffers[id];
+      if (buf) {
+        if (playBuffer(buf)) fire("webaudio-custom");
+        return;
+      }
+      decodeCustomSound(id).then(function (b) {
+        if (b) {
+          if (playBuffer(b)) fire("webaudio-custom");
+        } else {
+          // Couldn't decode the upload: fall back to the <audio> element so it still plays.
+          playHtmlSound(id).then(function (ok) { if (ok) fire("html"); });
+        }
+      });
+    };
+    const ctx = audio.ctx;
+    if (ctx && ctx.state !== "running") {
+      let r = null;
+      try { r = ctx.resume(); } catch (e) {}
+      if (r && r.then) r.then(run, run); else run();
+    } else {
+      run();
+    }
+  }
+
   function playSound(id) {
     unlockAudio();
     if (!id || id === "none") return;
     function fire(via) {
       logEvent({ type: "play", sound: id, via: via });
+    }
+    if (mixWithMusic() && audio.ctx) {
+      playSoundMixed(id, fire);
+      return;
     }
     function viaWeb() {
       const ok = playSynth(id);
@@ -1640,6 +1756,7 @@ input:focus { border-color: var(--line-strong); }
     loopInterval: null,
     loopRaf: null,
     haptics: stored.haptics !== false,
+    mixWithMusic: stored.mixWithMusic !== false,
     customSounds: [],
     uploadEvent: null,
     prompt: null
@@ -1687,6 +1804,8 @@ input:focus { border-color: var(--line-strong); }
       try { URL.revokeObjectURL(audio.urls[rec.id]); } catch (e) {}
     }
     audio.urls[rec.id] = URL.createObjectURL(rec.blob);
+    audio.blobs[rec.id] = rec.blob;
+    delete audio.buffers[rec.id];
   }
 
   function loadCustomSounds() {
@@ -1853,6 +1972,8 @@ input:focus { border-color: var(--line-strong); }
       try { URL.revokeObjectURL(audio.urls[id]); } catch (e) {}
       delete audio.urls[id];
     }
+    delete audio.blobs[id];
+    delete audio.buffers[id];
     state.customSounds = state.customSounds.filter(function (s) { return s.id !== id; });
     saveStore();
     return deleteCustomSoundRecord(id).then(function () {
@@ -2616,6 +2737,15 @@ input:focus { border-color: var(--line-strong); }
               '<div class="haptics-label">Haptics</div>' +
               '<button type="button" class="switch' + (state.haptics !== false ? " on" : "") + '" data-action="toggle-haptics" role="switch" aria-checked="' + (state.haptics !== false ? "true" : "false") + '" aria-label="Toggle haptics"><i></i></button>' +
             "</div>" +
+            '<div class="haptics-row">' +
+              '<div class="haptics-label">Play alongside music</div>' +
+              '<button type="button" class="switch' + (state.mixWithMusic !== false ? " on" : "") + '" data-action="toggle-mix" role="switch" aria-checked="' + (state.mixWithMusic !== false ? "true" : "false") + '" aria-label="Toggle play alongside music"><i></i></button>' +
+            "</div>" +
+            '<p class="phase-hint" style="margin:-6px 0 12px">' +
+              (state.mixWithMusic !== false
+                ? "On: music from other apps keeps playing while the timer sounds. On iPhone, timer sounds are muted if the Ring/Silent switch is set to silent."
+                : "Off: timer sounds play even when the iPhone Ring/Silent switch is set to silent, but music from other apps may pause.") +
+            "</p>" +
             '<div class="footer-actions">' +
               '<button type="button" class="ghost-btn" data-action="export">Export</button>' +
               '<button type="button" class="ghost-btn" data-action="import">Import</button>' +
@@ -3109,6 +3239,13 @@ input:focus { border-color: var(--line-strong); }
       t.setAttribute("aria-checked", state.haptics !== false ? "true" : "false");
       return;
     }
+    if (action === "toggle-mix") {
+      state.mixWithMusic = state.mixWithMusic === false;
+      saveStore();
+      unlockAudio();
+      render();
+      return;
+    }
     if (action === "toggle-edit-more") {
       readTitle();
       state.moreEdit = !state.moreEdit;
@@ -3506,6 +3643,9 @@ input:focus { border-color: var(--line-strong); }
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "hidden") persistDraftIfHidden();
     if (document.visibilityState === "visible") {
+      try {
+        if (audio.ctx && audio.unlocked && audio.ctx.state !== "running" && audio.ctx.state !== "closed") audio.ctx.resume();
+      } catch (e) {}
       if (state.run && !state.run.paused && !state.run.done) {
         requestWake();
         catchUp();
